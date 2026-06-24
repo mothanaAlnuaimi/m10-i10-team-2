@@ -1,15 +1,3 @@
-"""FastAPI application — recipe service (reference implementation).
-
-Discipline gates the autograder enforces:
-- Neo4j driver, Weaviate client, spaCy pipeline, and the flan-t5-base
-  generator are constructed exactly once per process inside `lifespan`.
-- `CORSMiddleware` registered with `allow_origins=[WEB_ORIGIN]`.
-- `/extract`, `/kg/query`, `/rag/answer` use Pydantic shapes from `models.py`.
-- `/kg/query` converts `UnsupportedQueryError` to 422 with structured detail.
-- `/readyz` probes Neo4j (`RETURN 1`) AND Weaviate (`client.is_ready()`)
-  within 2 seconds; failure → 503.
-- `/healthz` does NOT touch Neo4j or Weaviate.
-"""
 import os
 from contextlib import asynccontextmanager
 
@@ -37,29 +25,29 @@ from .nlp import extract_entities
 from .rag import compose_rag
 from .w9b_mapper.errors import UnsupportedQueryError
 from .w9b_mapper.shapes import SUPPORTED_PATTERNS
+from .settings import Settings
 
+settings = Settings()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.neo4j_driver = GraphDatabase.driver(
-        os.environ["NEO4J_URI"],
-        auth=(os.environ["NEO4J_USER"], os.environ["NEO4J_PASSWORD"]),
+        settings.neo4j_uri,
+        auth=(settings.neo4j_user, settings.neo4j_password),
     )
-    app.state.weaviate_client = weaviate.Client(os.environ["WEAVIATE_URL"])
+    app.state.weaviate_client = weaviate.Client(settings.weaviate_url)
     app.state.nlp = spacy.load("en_core_web_sm")
     app.state.generator = load_generator()
-    # Same sentence-transformers model the seed used at ingest. The
-    # Weaviate class is `vectorizer=none`, so /rag/answer encodes the
-    # query externally and queries via `with_near_vector`.
     app.state.embedder = SentenceTransformer("sentence-transformers/all-MiniLM-L6-v2")
     yield
     app.state.neo4j_driver.close()
 
 
 app = FastAPI(title="M10 Recipe Service", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[os.environ.get("WEB_ORIGIN", "http://localhost:3000")],
+    allow_origins=[settings.web_origin],
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -109,11 +97,13 @@ def readyz(
     weaviate_client=Depends(get_weaviate),
 ):
     detail = {"neo4j": "unknown", "weaviate": "unknown"}
+    
     try:
         session.run("RETURN 1").single()
         detail["neo4j"] = "ok"
     except Exception as exc:
         detail["neo4j"] = f"unavailable: {exc.__class__.__name__}"
+        
     try:
         if weaviate_client.is_ready():
             detail["weaviate"] = "ok"
@@ -124,4 +114,5 @@ def readyz(
 
     if detail["neo4j"] != "ok" or detail["weaviate"] != "ok":
         raise HTTPException(status_code=503, detail=detail)
+        
     return detail
