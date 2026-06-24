@@ -1,11 +1,9 @@
 import os
-import asyncio
-import concurrent.futures
 from contextlib import asynccontextmanager
 
 import spacy
 import weaviate
-from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from neo4j import GraphDatabase
 from sentence_transformers import SentenceTransformer
@@ -58,13 +56,7 @@ app.add_middleware(
 
 @app.post("/extract", response_model=ExtractResponse)
 def extract(req: ExtractRequest, nlp=Depends(get_nlp)) -> ExtractResponse:
-    try:
-        return ExtractResponse(entities=extract_entities(req.text, nlp))
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Extraction failure: {str(exc)}"
-        )
+    return ExtractResponse(entities=extract_entities(req.text, nlp))
 
 
 @app.post("/kg/query", response_model=KGResponse)
@@ -79,15 +71,8 @@ def kg_query(req: KGRequest, session=Depends(get_session)) -> KGResponse:
                 supported_patterns=list(SUPPORTED_PATTERNS),
             ).model_dump(),
         )
-    
-    try:
-        rows = [r.data() for r in session.run(cypher, **params)]
-        return KGResponse(cypher=cypher, rows=rows, count=len(rows))
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"KG Query execution failure: {str(exc)}"
-        )
+    rows = [r.data() for r in session.run(cypher, **params)]
+    return KGResponse(cypher=cypher, rows=rows, count=len(rows))
 
 
 @app.post("/rag/answer", response_model=RAGResponse)
@@ -97,14 +82,8 @@ def rag_answer(
     generator=Depends(get_generator),
     embedder=Depends(get_embedder),
 ) -> RAGResponse:
-    try:
-        result = compose_rag(req.question, embedder, weaviate_client, generator, k=req.k)
-        return RAGResponse(**result)
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"RAG formulation failure: {str(exc)}"
-        )
+    result = compose_rag(req.question, embedder, weaviate_client, generator, k=req.k)
+    return RAGResponse(**result)
 
 
 @app.get("/healthz", response_model=HealthResponse)
@@ -119,30 +98,19 @@ def readyz(
 ):
     detail = {"neo4j": "unknown", "weaviate": "unknown"}
     
-    def probe_databases():
+    try:
         session.run("RETURN 1").single()
         detail["neo4j"] = "ok"
+    except Exception as exc:
+        detail["neo4j"] = f"unavailable: {exc.__class__.__name__}"
         
+    try:
         if weaviate_client.is_ready():
             detail["weaviate"] = "ok"
         else:
             detail["weaviate"] = "not ready"
-
-    try:
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            future = executor.submit(probe_databases)
-            future.result(timeout=2.0)
-            
-    except concurrent.futures.TimeoutError:
-        raise HTTPException(
-            status_code=503, 
-            detail={"error": "Readiness probe timed out within 2 seconds", "current_state": detail}
-        )
     except Exception as exc:
-        if detail["neo4j"] != "ok" and "neo4j" in str(exc).lower():
-            detail["neo4j"] = f"unavailable: {exc.__class__.__name__}"
-        if detail["weaviate"] != "ok" and "weaviate" in str(exc).lower():
-            detail["weaviate"] = f"unavailable: {exc.__class__.__name__}"
+        detail["weaviate"] = f"unavailable: {exc.__class__.__name__}"
 
     if detail["neo4j"] != "ok" or detail["weaviate"] != "ok":
         raise HTTPException(status_code=503, detail=detail)
