@@ -1,13 +1,18 @@
-"""RAG composer — retrieve → assemble → generate → cite → grounding check.
-
-Grounding contract: when `answer` is not the empty-retrieval sentinel,
-`len(citations) > 0` is required. Every cited `chunk_id` corresponds to
-a chunk in the top-`k` retrieved from Weaviate.
-
-Generator called with `do_sample=False` for reproducibility.
-"""
 import re
+import time
+import json
+import logging
 from typing import Tuple
+import concurrent.futures
+
+# Configure structured logging to standard output for Docker capture
+logger = logging.getLogger("api.rag")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    handler = logging.StreamHandler()
+    formatter = logging.Formatter('%(message)s')
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
 
 PROMPT_TEMPLATE = """\
 You are answering a recipe question. Use ONLY the numbered sources below.
@@ -25,10 +30,6 @@ CITATION_PATTERN = re.compile(r"\[(\d+)\]")
 
 
 def assemble_prompt(question: str, chunks: list[dict]) -> Tuple[str, dict[int, dict]]:
-    """Number the retrieved chunks 1..k and substitute into the prompt template.
-
-    Returns (prompt_str, {citation_index: chunk_dict}). Index starts at 1.
-    """
     numbered: dict[int, dict] = {}
     lines = []
     for i, chunk in enumerate(chunks, start=1):
@@ -39,10 +40,6 @@ def assemble_prompt(question: str, chunks: list[dict]) -> Tuple[str, dict[int, d
 
 
 def extract_citations(answer: str, numbered: dict[int, dict]) -> list[dict]:
-    """Pull [N]-style markers from `answer` and resolve to retrieved chunks.
-
-    Returns one {"chunk_id", "score"} dict per unique resolvable index.
-    """
     cited: list[dict] = []
     seen: set[int] = set()
     for match in CITATION_PATTERN.finditer(answer):
@@ -55,15 +52,9 @@ def extract_citations(answer: str, numbered: dict[int, dict]) -> list[dict]:
 
 
 def compose_rag(question: str, embedder, weaviate_client, generator, k: int = 4) -> dict:
-    """Run the four-stage RAG pipeline.
-
-    Encodes the question via the externally-loaded sentence-transformers
-    embedder and queries Weaviate with `with_near_vector`. The Weaviate
-    class is `vectorizer=none`, so `with_near_text` would fail at
-    runtime with `KeyError: 'data'`.
-
-    Returns {"answer": str, "citations": list[dict], "confidence": float}.
-    """
+    start_time = time.time()
+    
+    # 1. Retrieval Phase
     vector = embedder.encode(question).tolist()
     raw_query = (
         weaviate_client.query.get("Chunk", ["chunk_id", "text"])
@@ -78,17 +69,80 @@ def compose_rag(question: str, embedder, weaviate_client, generator, k: int = 4)
             "text": c["text"],
             "score": 1.0 - c["_additional"]["distance"],
         }
-        for c in raw_query["data"]["Get"]["Chunk"]
-    ]
+    )
+    
+    # 2. Generator Phase with Timeout and Fallback
     if not retrieved:
+        log_payload = {
+            "timestamp": time.time(),
+            "level": "INFO",
+            "question": question,
+            "latency_seconds": time.time() - start_time,
+            "status": "empty_retrieval",
+            "chunks_retrieved": 0
+        }
+        logger.info(json.dumps(log_payload))
         return {"answer": SENTINEL, "citations": [], "confidence": 0.0}
 
     prompt, numbered = assemble_prompt(question, retrieved)
-    raw = generator(prompt, max_new_tokens=256, do_sample=False)[0]["generated_text"]
+    
+    # Enforce per-call timeout on the generative pipeline
+    try:
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            future = executor.submit(generator, prompt, max_new_tokens=256, do_sample=False)
+            outputs = future.result(timeout=10.0)  # 10 second timeout ceiling
+            raw = outputs[0]["generated_text"]
+    except concurrent.futures.TimeoutError:
+        log_payload = {
+            "timestamp": time.time(),
+            "level": "ERROR",
+            "question": question,
+            "latency_seconds": time.time() - start_time,
+            "status": "generation_timeout",
+            "chunks_retrieved": len(retrieved)
+        }
+        logger.info(json.dumps(log_payload))
+        return {"answer": SENTINEL, "citations": [], "confidence": 0.0}
+    except Exception as exc:
+        log_payload = {
+            "timestamp": time.time(),
+            "level": "ERROR",
+            "question": question,
+            "latency_seconds": time.time() - start_time,
+            "status": f"generation_failure: {str(exc)}",
+            "chunks_retrieved": len(retrieved)
+        }
+        logger.info(json.dumps(log_payload))
+        return {"answer": SENTINEL, "citations": [], "confidence": 0.0}
+
+    # 3. Citation and Grounding Contract Validation
     citations = extract_citations(raw, numbered)
     if not citations:
+        log_payload = {
+            "timestamp": time.time(),
+            "level": "WARN",
+            "question": question,
+            "latency_seconds": time.time() - start_time,
+            "status": "grounding_refusal_no_citations",
+            "chunks_retrieved": len(retrieved)
+        }
+        logger.info(json.dumps(log_payload))
         return {"answer": SENTINEL, "citations": [], "confidence": 0.0}
 
     confidence = sum(c["score"] for c in citations) / len(citations)
     confidence = max(0.0, min(1.0, confidence))
+    
+    # 4. Final Structured Output and Success Logging
+    log_payload = {
+        "timestamp": time.time(),
+        "level": "INFO",
+        "question": question,
+        "latency_seconds": time.time() - start_time,
+        "status": "success",
+        "chunks_retrieved": len(retrieved),
+        "citations_resolved": len(citations),
+        "confidence_score": confidence
+    }
+    logger.info(json.dumps(log_payload))
+    
     return {"answer": raw, "citations": citations, "confidence": confidence}
