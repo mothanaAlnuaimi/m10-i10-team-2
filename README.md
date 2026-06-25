@@ -32,23 +32,81 @@ TEAM.md                   Team roster — team fills in
 CONTRIBUTING.md           Branch convention + internal-PR protocol
 ```
 
-## Bring up the stack (runbook — Infra-Integration lead drafts this)
+## Bring up the stack (runbook)
 
+### Prerequisites
+- Docker Desktop running (WSL2 backend on Windows).
+- Git installed.
+
+### Steps
+
+1. **Clone the team fork** (skip if already cloned):
 ```bash
-cp .env.example .env  # edit values; never commit .env
-
-docker compose up -d --build
-bash scripts/healthcheck_stack.sh
-bash scripts/seed_neo4j.sh
-bash scripts/seed_weaviate.sh
-
-# Demo curl
-curl -s -X POST http://localhost:8000/rag/answer \
-  -H 'Content-Type: application/json' \
-  -d '{"question": "How do I prep ginger for stir-fry?"}' | jq .
-
-# Open the web UI at http://localhost:3000/rag
+   git clone https://github.com/<team-fork-owner>/m10-i10-team-N.git
+   cd m10-i10-team-N
 ```
+
+2. **Create your local `.env` from the template, then fill in the password:**
+```bash
+   cp .env.example .env
+```
+   Edit `.env` and set a real value for `NEO4J_PASSWORD` (and update the
+   matching half of `NEO4J_AUTH=neo4j/<same password>`). Never commit `.env`
+   — it is `.gitignore`'d.
+
+3. **Bring up the stack:**
+```bash
+   docker compose up -d --build
+```
+   First build pulls large Python ML dependencies (torch, transformers,
+   sentence-transformers, spaCy) — expect 15–30+ min on a cold Docker
+   cache depending on connection speed. Subsequent builds are cached and
+   much faster.
+
+4. **Wait for all four services to report healthy:**
+```bash
+   docker compose ps
+```
+   Re-run until `api`, `web`, `neo4j`, and `weaviate` all show
+   `(healthy)`. The `api` service loads spaCy + flan-t5-base on first
+   boot and can take several minutes — its healthcheck `start_period`
+   is set generously to accommodate this.
+
+5. **Seed the graph and vector store:**
+```bash
+   bash scripts/seed_neo4j.sh
+   bash scripts/seed_weaviate.sh
+```
+   Both scripts are idempotent — safe to re-run without duplicating
+   data. Run them from the repo root (where `docker-compose.yml` lives).
+
+6. **Run the demo curl:**
+```bash
+   curl -s -X POST http://localhost:8000/rag/answer \
+     -H 'Content-Type: application/json' \
+     -d '{"question": "How do I prep ginger for stir-fry?"}'
+```
+   Expect HTTP 200 with a non-empty `citations` array and a `confidence`
+   greater than 0.
+
+   > **Windows / Git Bash note:** if any command involving a path
+   > starting with `/` gets mis-translated to a Windows path (e.g.
+   > `/app/...` → `C:/Program Files/Git/app/...`), prefix the command
+   > with `MSYS_NO_PATHCONV=1`.
+
+7. **Open the web UI:**
+   Navigate to <http://localhost:3000/rag> in a browser, submit the
+   seeded question **"Find Sichuan recipes that use ginger"**, and
+   confirm a cited answer renders with at least one `[N]`-style
+   citation marker.
+
+8. **Tear down:**
+```bash
+   docker compose down -v
+```
+   This removes containers, the network, and named volumes
+   (`neo4j_data`, `weaviate_data`) for a clean slate. Re-running step 3
+   onward from empty volumes should reproduce the same healthy stack.
 
 ## Submission
 
