@@ -1,33 +1,92 @@
 # Integration 10 — four-service stack.
 #
-# TODO (Infra-Integration lead): author this file.
+# Authored by: Infra-Integration lead.
 #
-# Required services: api, web, neo4j, weaviate.
-#
-# Per the Evaluation Methodology in integration-task-spec.md:
 # - Every service declares a healthcheck.
-# - `api.depends_on` includes both `neo4j` and `weaviate` with
-#   `condition: service_healthy`.
-# - `web.depends_on` includes `api` with `condition: service_healthy`.
-# - api build: long-form `context: .` + `dockerfile: api/Dockerfile`
-#   (NOT `build: ./api` — see reading Section 11; api container runs
-#   `uvicorn api.main:app` and needs repo-root context so package-
-#   relative imports resolve).
-# - api env: NEO4J_URI=bolt://neo4j:7687, WEAVIATE_URL=http://weaviate:8080,
-#           WEB_ORIGIN=${WEB_ORIGIN}.
-# - web NEXT_PUBLIC_API_URL=http://localhost:8000 must be a BUILD ARG
-#   (under `services.web.build.args`), not a runtime `environment:` entry.
-#   Next.js bakes NEXT_PUBLIC_* into the client bundle at build time; a
-#   runtime env var runs in the container but never reaches the browser.
-# - neo4j: image neo4j:5-community; NEO4J_dbms_memory_heap_max__size=1G,
-#          NEO4J_dbms_memory_pagecache_size=512M; named volume neo4j_data
-#          mounted at /data; healthcheck via cypher-shell.
-# - weaviate: image semitechnologies/weaviate:1.24.10; named volume
-#             weaviate_data mounted at /var/lib/weaviate;
-#             DEFAULT_VECTORIZER_MODULE=none; healthcheck via
-#             /v1/.well-known/ready.
-# - volumes block declares named neo4j_data and weaviate_data.
+# - `api.depends_on` waits on neo4j + weaviate being healthy.
+# - `web.depends_on` waits on api being healthy.
+# - api build uses repo-root context (package-relative imports: `uvicorn api.main:app`).
+# - NEXT_PUBLIC_API_URL is a build ARG (baked into the browser bundle at build time),
+#   not a runtime environment var.
 
-services: {}
+services:
+  neo4j:
+    image: neo4j:5-community
+    ports:
+      - "7687:7687"
+      - "7474:7474"
+    environment:
+      NEO4J_AUTH: "neo4j/${NEO4J_PASSWORD}"
+      NEO4J_dbms_memory_heap_max__size: "1G"
+      NEO4J_dbms_memory_pagecache_size: "512M"
+    volumes:
+      - neo4j_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u ${NEO4J_USER} -p ${NEO4J_PASSWORD} 'RETURN 1'"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
 
-volumes: {}
+  weaviate:
+    image: semitechnologies/weaviate:1.24.10
+    ports:
+      - "8080:8080"
+    environment:
+      QUERY_DEFAULTS_LIMIT: "20"
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED: "true"
+      PERSISTENCE_DATA_PATH: "/var/lib/weaviate"
+      DEFAULT_VECTORIZER_MODULE: "none"
+    volumes:
+      - weaviate_data:/var/lib/weaviate
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "--tries=1", "http://localhost:8080/v1/.well-known/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    depends_on:
+      neo4j:
+        condition: service_healthy
+      weaviate:
+        condition: service_healthy
+    environment:
+      NEO4J_URI: "bolt://neo4j:7687"
+      WEAVIATE_URL: "http://weaviate:8080"
+      NEO4J_USER: "${NEO4J_USER}"
+      NEO4J_PASSWORD: "${NEO4J_PASSWORD}"
+      WEB_ORIGIN: "${WEB_ORIGIN}"
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/readyz', timeout=5).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 360s
+
+  web:
+    build:
+      context: ./web
+      args:
+        NEXT_PUBLIC_API_URL: "http://localhost:8000"
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:3000', r => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  neo4j_data: {}
+  weaviate_data: {}
